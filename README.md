@@ -1,3 +1,5 @@
+<img src="netme-logo.png" alt="NetMe logo" width="100" height="100">
+
 # NetMe
 
 NetMe is a lightweight internet monitor for Ubuntu. When a call freezes or a page stops loading, open NetMe to see when the connection dropped, which checks failed, and whether it recovered.
