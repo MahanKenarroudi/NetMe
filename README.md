@@ -6,11 +6,11 @@ NetMe is a lightweight internet monitor for Ubuntu. When a call freezes or a pag
 
 [Download NetMe for Ubuntu](https://github.com/MahanKenarroudi/NetMe/releases/latest) · [Run from source](#run-from-source) · [License](LICENSE)
 
-| Online after a brief outage | DNS lookup failure with an active VPN |
+| Ubuntu dark theme | Ubuntu light theme |
 |:---:|:---:|
-| ![NetMe showing a recovered connection and one interruption](online.png) | ![NetMe showing a name lookup failure while a VPN is active](vpn-dns.png) |
+| ![NetMe 0.4.0 in Ubuntu’s dark theme](NetMe-dark.png) | ![NetMe 0.4.0 in Ubuntu’s light theme](NetMe-light.png) |
 
-*Screenshots from NetMe 0.3.0 using simulated network events.*
+*NetMe 0.4.0 interface previews using simulated network events.*
 
 ## Get started
 
