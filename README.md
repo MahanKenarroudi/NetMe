@@ -16,9 +16,19 @@ NetMe is a lightweight internet monitor for Ubuntu. When a call freezes or a pag
 
 Download the `.deb` file from [Releases](https://github.com/MahanKenarroudi/NetMe/releases), open it in Ubuntu App Center, and choose **Install**. Launch **NetMe** from Applications. Leave the window open or minimized to keep monitoring. Closing it stops the checks.
 
-- **Read the timeline.** Each bar represents a check in the last ten minutes. Green means the checks passed, amber flags a partial or uncertain result, red means both internet targets failed, and gray marks gaps.
+- **Read the timeline.** The timeline shows five minutes of recent checks. Green means the checks passed, amber flags an unstable connection or a partial failure, red means connectivity checks failed, and gray marks gaps.
 - **Review interruptions.** Two consecutive problem checks count as one incident. Open **History** to see the last 30 days or copy a report for support.
 - **Troubleshoot.** NetMe checks connectivity, DNS, VPN routes and configured GNOME proxy ports. It explains what it found and asks before running a repair.
+
+## Website and proxy checks
+
+Open **Websites** in the header to monitor up to three HTTP or HTTPS addresses. NetMe checks each address every 15 seconds, or every five seconds while the panel is open. **Check now** refreshes immediately. Ubuntu network and proxy changes also trigger a refresh.
+
+**Route TCP** measures the fastest TCP connection through Ubuntu’s routing, including system-wide tunnels when they carry the test traffic. **Proxy HTTPS** measures a fresh HTTPS request through the selected proxy. The numbers can differ because they measure different routes and operations.
+
+NetMe uses Ubuntu’s system proxy by default. In **Websites → Proxy**, enter an HTTP or SOCKS5 address with a port if your client exposes a separate proxy. Clear the address to return to automatic mode. When a custom proxy is selected, website checks use it and report failures through that route. Browser-only VPNs require a proxy endpoint that NetMe can use.
+
+NetMe marks the connection **Unstable** when checks frequently fail or response times stay well above its recent baseline. Desktop notifications report sustained outages and confirmed recoveries with approximate downtime.
 
 ## Repairs and VPNs
 
@@ -30,16 +40,16 @@ VPN reconnection requires one active NetworkManager VPN or WireGuard profile wit
 
 ## How monitoring works
 
-Every ten seconds, NetMe tries TCP connections to `1.1.1.1` and `8.8.8.8` on port 443 and asks the system resolver for `example.com`, falling back to `www.iana.org`. Response time is the faster successful TCP connection. If both addresses fail, NetMe checks the local IPv4 gateway. Blocked probes, cached DNS, captive portals and IPv6-only networks can affect the result.
+Every five seconds, NetMe tries TCP connections to `1.1.1.1` and `8.8.8.8` on port 443 and asks the system resolver for `example.com`, falling back to `www.iana.org`. Route TCP shows the faster successful TCP connection. If both addresses fail, NetMe checks the local IPv4 gateway. Blocked probes, cached DNS, captive portals and IPv6-only networks can affect the result.
 
 NetMe stores reports in `~/.local/state/netme/history.sqlite` by default. It excludes VPN profile names, proxy addresses and credentials from reports. There is no account or analytics service.
 
 ## Run from source
 
-Tested on Ubuntu 24.04 with Python 3 and GTK 3. From the repository directory, run the following commands.
+Tested on Ubuntu 24.04 with Python 3, GTK 4 and libadwaita. From the repository directory, run the following commands.
 
 ```bash
-sudo apt install python3 python3-gi python3-cairo gir1.2-gtk-3.0 iproute2 iputils-ping
+sudo apt install python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-soup-3.0 iproute2 iputils-ping
 /usr/bin/python3 netme.py
 ```
 

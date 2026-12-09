@@ -1,5 +1,8 @@
 #!/usr/bin/python3
 """NetMe — a small GTK connection monitor. GPL-3.0-or-later."""
+from collections import deque
+from statistics import median
+from urllib.parse import urlsplit
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -7,10 +10,7 @@ import shutil
 import sys
 import os
 from pathlib import Path
-import io
 import json
-import cairo
-import math
 import socket
 import sqlite3
 import subprocess
@@ -18,26 +18,29 @@ import threading
 import time
 
 import gi
-gi.require_version("Gtk", "3.0")
-gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Soup", "3.0")
+from gi.repository import Adw, Gio, GLib, Gtk, Soup
 
-INTERVAL = 10
+INTERVAL = 5
+WEBSITE_INTERVAL = 15
+PROXY_TEST_URL = "https://example.com/"
 TARGETS = ("1.1.1.1", "8.8.8.8")
-GREEN, AMBER, RED, GRAY = "#008562", "#b5630b", "#c23c39", "#657483"
 STATES = {
-    "start": ("Checking…", "Testing your connection", GRAY),
-    "ok": ("Online", "Internet and DNS checks passed", GREEN),
-    "paused": ("Paused", "Monitoring is paused", GRAY),
-    "dns": ("DNS issue", "Internet reachable, but name lookup failed", AMBER),
-    "vpn_path": ("VPN route check failed", "The tunnel or its network may be down", AMBER),
-    "vpn_dns": ("DNS issue with VPN", "Name lookup failed while a tunnel was active", AMBER),
-    "limited": ("Limited", "Only one internet target responded", AMBER),
-    "local": ("No route", "Check your Wi-Fi or network cable", RED),
-    "router": ("Connection issue", "Router and internet checks failed", RED),
-    "outside": ("Internet unreachable", "Router responded, but internet checks failed", RED),
-    "unknown": ("Checks failed", "Neither internet target responded", RED),
-    "error": ("Check unavailable", "Could not run the network checks", GRAY),
+    "start": ("Checking…", "Testing your connection", "dim-label"),
+    "ok": ("Online", "Internet and DNS checks passed", "success"),
+    "paused": ("Paused", "Monitoring is paused", "dim-label"),
+    "dns": ("DNS issue", "Internet reachable, but name lookup failed", "warning"),
+    "vpn_path": ("VPN route check failed", "The tunnel or its network may be down", "warning"),
+    "vpn_dns": ("DNS issue with VPN", "Name lookup failed while a tunnel was active", "warning"),
+    "unstable": ("Unstable", "Connection quality has dropped", "warning"),
+    "limited": ("Limited", "Only one internet target responded", "warning"),
+    "local": ("No route", "Check your Wi-Fi or network cable", "error"),
+    "router": ("Connection issue", "Router and internet checks failed", "error"),
+    "outside": ("Internet unreachable", "Router responded, but internet checks failed", "error"),
+    "unknown": ("Checks failed", "Neither internet target responded", "error"),
+    "error": ("Check unavailable", "Could not run the network checks", "dim-label"),
 }
 
 
@@ -340,6 +343,121 @@ def stamp(t):
     return datetime.fromtimestamp(t).strftime("%H:%M:%S")
 
 
+OUTAGE_STATES = frozenset({"dns", "vpn_dns", "vpn_path", "local", "router", "outside", "unknown"})
+
+
+def duration_label(seconds):
+    minutes, seconds = divmod(round(seconds), 60)
+    if minutes:
+        return f"{minutes} min {seconds} sec"
+    return f"{seconds} sec"
+
+
+class ConnectionHealth:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.previous = None
+        self.recent = deque(maxlen=6)
+        self.baseline = deque(maxlen=60)
+        self.slow = 0
+        self.failed = None
+        self.outage = None
+        self.recovered_at = None
+
+    def observe(self, now, kind, ms):
+        if self.previous is not None and not 0 < now - self.previous < 2 * INTERVAL + 2:
+            self.reset()
+        self.previous = now
+        self.recent.append(kind)
+
+        event = None
+        if kind in OUTAGE_STATES:
+            self.recovered_at = None
+            if self.outage is None:
+                if self.failed is None:
+                    self.failed = now
+                else:
+                    self.outage = self.failed
+                    event = ("Connection interrupted", STATES[kind][1])
+        else:
+            self.failed = None
+            if self.outage is not None:
+                if kind != "ok":
+                    self.recovered_at = None
+                elif self.recovered_at is None:
+                    self.recovered_at = now
+                else:
+                    duration = duration_label(self.recovered_at - self.outage)
+                    event = ("Connection restored", f"Interruption lasted about {duration}.")
+                    self.outage = None
+                    self.recovered_at = None
+
+        detail = None
+        if kind != "ok":
+            self.slow = 0
+        if kind == "ok" and ms is not None:
+            while self.baseline and now - self.baseline[0][0] > 600:
+                self.baseline.popleft()
+            usual = median(sample for _, sample in self.baseline) if len(self.baseline) >= 6 else None
+            if usual is not None and ms >= max(usual * 2, usual + 60):
+                self.slow += 1
+            else:
+                self.slow = 0
+                self.baseline.append((now, ms))
+            failures = sum(check in OUTAGE_STATES or check == "limited" for check in self.recent)
+            if failures >= 2:
+                detail = "Online now, but several recent checks failed"
+            elif self.slow >= 3:
+                detail = f"Response is slower than usual · typical {round(usual)} ms"
+        return detail, event
+
+
+def website_url(text):
+    text = text.strip()
+    if not text or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in text):
+        raise ValueError("Enter a website address such as https://example.com.")
+    if "://" not in text:
+        text = "https://" + text
+    try:
+        parts = urlsplit(text)
+        if (parts.scheme not in {"http", "https"} or not parts.hostname or parts.username is not None
+                or "\\" in text or parts.port == 0):
+            raise ValueError()
+        host = parts.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        default_port = 443 if parts.scheme == "https" else 80
+        if parts.port is not None and parts.port != default_port:
+            host += f":{parts.port}"
+        url = parts._replace(netloc=host, path=parts.path or "/", fragment="").geturl()
+        message = Soup.Message.new("HEAD", url)
+        if message is not None:
+            return message.get_uri().to_string()
+    except (ValueError, GLib.Error, UnicodeError):
+        pass
+    raise ValueError("Use an HTTP or HTTPS address without a username or password.")
+
+
+def proxy_url(text):
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        parts = urlsplit(text)
+        if (parts.scheme in ("http", "socks5") and parts.hostname and parts.port
+                and parts.username is None and parts.path in ("", "/")
+                and not (parts.query or parts.fragment)
+                and not any(c.isspace() or c in "\\" or ord(c) < 32 for c in text)):
+            host = parts.hostname
+            host = f"[{host}]" if ":" in host else host
+            return f"{parts.scheme}://{host}:{parts.port}"
+    except ValueError:
+        pass
+    raise ValueError("Enter an HTTP or SOCKS5 proxy address with a port.")
+
+
 class History:
     """Store confirmed incidents only. A gap in monitoring ends the observation."""
     def __init__(self, path):
@@ -347,6 +465,8 @@ class History:
         self.db.execute("CREATE TABLE IF NOT EXISTS events "
                         "(start REAL, last REAL, kind TEXT, recovered INTEGER)")
         self.db.execute("CREATE TABLE IF NOT EXISTS checks (at REAL, title TEXT, details TEXT)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS websites (url TEXT PRIMARY KEY)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         self.reset()
 
     def log_check(self, title, details):
@@ -357,11 +477,11 @@ class History:
         self.pending = self.active = self.previous = None
         self.samples = []
 
-    def record(self, t, kind):
+    def record(self, t, kind, display_kind=None):
         if self.previous is not None and not 0 < t - self.previous < 2 * INTERVAL:
             self.reset()
         self.previous = t
-        self.samples = (self.samples + [(t, kind)])[-60:]
+        self.samples = (self.samples + [(t, display_kind or kind)])[-60:]
         with self.db:
             self.db.execute("DELETE FROM checks WHERE at < ?", (t - 30 * 86400,))
             self.db.execute("DELETE FROM events WHERE last < ?", (t - 30 * 86400,))
@@ -405,24 +525,35 @@ class History:
 
 
 STYLE = b"""
-#netme, #netme box {background-color:#f8fafb; color:#192d39;}
-#netme label {color:#192d39; font: 10.5pt Sans;}
-#netme .brand {font-size:14pt; font-weight:700;}
-#netme .headline {font-size:23pt; font-weight:700;}
-#netme .sub {color:#566a77; font-size:10pt;}
-#netme .metric {font-size:15pt; font-weight:600;}
-#netme button {background:#ffffff; border:1px solid #dce4e7; border-radius:9px;
-               box-shadow:none; padding:5px 12px; min-height:20px; text-shadow:none;}
-#netme button:hover {background:#e8f1f0;}
-#netme button label {font-size:10pt; font-weight:600;}
-#netme separator {background:#dce4e7; min-height:1px;}
+.netme-badge {
+    min-width: 60px;
+    min-height: 60px;
+    border-radius: 999px;
+    background-color: alpha(currentColor, 0.10);
+}
+.netme-sample {
+    min-height: 14px;
+    border-radius: 3px;
+    background-color: currentColor;
+    opacity: 0.17;
+}
+.netme-sample.success, .netme-sample.warning, .netme-sample.error {
+    opacity: 0.85;
+}
 """
+
+STATUS_STYLE = {
+    "ok": ("object-select-symbolic", "success"),
+    "start": ("content-loading-symbolic", "dim-label"),
+    "paused": ("media-playback-pause-symbolic", "dim-label"),
+    "error": ("dialog-information-symbolic", "dim-label"),
+}
 
 
 def label(text, style="", align=0):
     widget = Gtk.Label(label=text, xalign=align)
     if style:
-        widget.get_style_context().add_class(style)
+        widget.add_css_class(style)
     return widget
 
 
@@ -431,10 +562,19 @@ def box(vertical=False, spacing=0):
                    else Gtk.Orientation.HORIZONTAL, spacing=spacing)
 
 
-def color(ctx, value, alpha=1):
-    rgba = Gdk.RGBA()
-    rgba.parse(value)
-    ctx.set_source_rgba(rgba.red, rgba.green, rgba.blue, alpha)
+def margin(widget, size):
+    widget.set_margin_top(size)
+    widget.set_margin_bottom(size)
+    widget.set_margin_start(size)
+    widget.set_margin_end(size)
+
+
+def status_style(kind):
+    if kind in STATUS_STYLE:
+        return STATUS_STYLE[kind]
+    if STATES[kind][2] == "warning":
+        return "dialog-warning-symbolic", "warning"
+    return "network-offline-symbolic", "error"
 
 
 class Monitor:
@@ -444,146 +584,142 @@ class Monitor:
         self.due = 0
         self.timer = None
         self.repairing = False
-        window.set_name("netme")
+        self.health = ConnectionHealth()
+        self.websites = dict.fromkeys((url for url, in history.db.execute(
+            "SELECT url FROM websites ORDER BY rowid LIMIT 3")), "Waiting for first check")
+        self.website_jobs = {}
+        self.website_rows = {}
+        self.website_dialog = None
+        row = history.db.execute("SELECT value FROM settings WHERE key='proxy'").fetchone()
+        self.custom_proxy = row[0] if row else None
+        self.website_session = self.new_website_session()
+        self.websites_due = self.proxy_due = 0
+        self.proxy_job = self.refresh_source = None
+        self.network_watches = []
         window.set_title("NetMe")
-        window.set_icon_name("network-transmit-receive")
-        window.set_resizable(False)
-        provider = Gtk.CssProvider()
-        provider.load_from_data(STYLE)
-        Gtk.StyleContext.add_provider_for_screen(window.get_screen(), provider, 600)
-        body = box(True, 18)
-        body.set_border_width(24)
-        body.set_size_request(404, -1)
-        window.add(body)
+        window.set_default_size(420, -1)
 
-        top = box()
-        top.pack_start(label("NetMe", "brand"), True, True, 0)
-        self.pause = Gtk.Button(label="Pause")
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        header.add_css_class("flat")
+        toolbar.add_top_bar(header)
+        history_button = Gtk.Button(icon_name="document-open-recent-symbolic",
+                                    tooltip_text="Connection history")
+        history_button.update_property([Gtk.AccessibleProperty.LABEL], ["Connection history"])
+        history_button.connect("clicked", self.show_history)
+        header.pack_start(history_button)
+        sites = Gtk.Button(icon_name="web-browser-symbolic", tooltip_text="Websites")
+        sites.update_property([Gtk.AccessibleProperty.LABEL], ["Websites"])
+        sites.connect("clicked", self.show_websites)
+        header.pack_start(sites)
+
+        self.pause = Gtk.Button(icon_name="media-playback-pause-symbolic",
+                                tooltip_text="Pause monitoring")
+        self.pause.update_property([Gtk.AccessibleProperty.LABEL], ["Pause monitoring"])
         self.pause.connect("clicked", self.toggle)
-        self.trouble = Gtk.Button(label="Troubleshoot")
-        self.trouble.connect("clicked", self.troubleshoot)
-        top.set_spacing(8)
-        top.add(self.trouble)
-        top.add(self.pause)
-        body.add(top)
+        header.pack_end(self.pause)
 
-        status = box(True, 5)
-        self.badge = Gtk.Image()
-        self.badge.set_size_request(-1, 68)
-        status.add(self.badge)
-        self.title = label("", "headline", .5)
-        self.detail = label("", "sub", .5)
-        status.add(self.title)
-        status.add(self.detail)
-        body.add(status)
+        body = box(True, 18)
+        margin(body, 22)
+        toolbar.set_content(body)
+        window.set_content(toolbar)
 
-        timeline = box(True, 6)
-        self.bars = Gtk.Image()
-        self.bars.set_size_request(-1, 28)
-        self.bars.set_tooltip_text("Each bar is one check. Green: online. Amber: limited. "
-                                   "Red: unreachable. Gray: no data.")
-        timeline.add(self.bars)
+        status = box(True, 6)
+        self.badge = Gtk.Image(pixel_size=28, halign=Gtk.Align.CENTER)
+        status.append(self.badge)
+        self.title = label("", "title-1", .5)
+        self.detail = label("", "dim-label", .5)
+        self.detail.set_wrap(True)
+        self.detail.set_justify(Gtk.Justification.CENTER)
+        status.append(self.title)
+        status.append(self.detail)
+        body.append(status)
+
+        card = box(True, 0)
+        card.add_css_class("card")
+        body.append(card)
+
+        timeline = box(True, 8)
+        margin(timeline, 14)
+        chart = box(spacing=2)
+        chart.set_homogeneous(True)
+        chart.set_tooltip_text("Green means online. Amber means unstable or limited. "
+                               "Red means unreachable. Gray means no data.")
+        self.bars = [box() for _ in range(60)]
+        for bar in self.bars:
+            bar.add_css_class("netme-sample")
+            chart.append(bar)
+        timeline.append(chart)
         axis = box()
-        axis.pack_start(label("10 min ago", "sub"), True, True, 0)
-        axis.add(label("Now", "sub"))
-        timeline.add(axis)
-        body.add(timeline)
-        body.add(Gtk.Separator())
+        ago = label("5 min ago", "caption")
+        ago.set_hexpand(True)
+        axis.append(ago)
+        axis.append(label("Now", "caption"))
+        timeline.append(axis)
+        card.append(timeline)
+        card.append(Gtk.Separator())
 
-        metrics = box()
-        self.latency = label("—", "metric")
-        self.count = label("0", "metric", 1)
-        for title, value, align in [("Response time", self.latency, 0),
+        metrics = box(spacing=12)
+        margin(metrics, 14)
+        self.latency = label("—", "title-3")
+        self.count = label("0", "title-3", 1)
+        self.proxy_value = label("Checking…", "title-3", .5)
+        self.proxy_value.set_tooltip_text("HTTPS response through the selected proxy to example.com. "
+                                         "None means Ubuntu selected a direct route for this address.")
+        for title, value, align in [("Route TCP", self.latency, 0),
+                                    ("Proxy HTTPS", self.proxy_value, .5),
                                     ("Interruptions today", self.count, 1)]:
             group = box(True, 3)
-            group.add(label(title, "sub", align))
-            group.add(value)
-            metrics.pack_start(group, True, True, 0)
-        self.latency.set_tooltip_text("Fastest TCP connection to either test address")
+            group.set_hexpand(True)
+            group.append(label(title, "dim-label", align))
+            group.append(value)
+            metrics.append(group)
+        self.latency.set_tooltip_text("Raw TCP through the OS route. Bypasses application proxies and may use a system-wide VPN tunnel.")
         self.count.set_tooltip_text("Two consecutive unsuccessful or limited checks count as one incident.")
-        body.add(metrics)
-        bottom = box()
-        self.last = label("", "sub")
-        bottom.pack_start(self.last, True, True, 0)
-        history_button = Gtk.Button(label="History")
-        history_button.connect("clicked", self.show_history)
-        bottom.add(history_button)
-        body.add(bottom)
+        card.append(metrics)
+
+        self.last = label("", "caption", .5)
+        body.append(self.last)
+        self.trouble = Gtk.Button(label="Troubleshoot", halign=Gtk.Align.CENTER)
+        self.trouble.add_css_class("pill")
+        self.trouble.connect("clicked", self.troubleshoot)
+        body.append(self.trouble)
         self.render("start", None)
-        window.connect("destroy", self.stop)
+        window.connect("close-request", self.stop)
 
-    @staticmethod
-    def paint(image, width, height, draw):
-        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
-        draw(cairo.Context(surface), width)
-        data = io.BytesIO()
-        surface.write_to_png(data)
-        loader = GdkPixbuf.PixbufLoader.new_with_type("png")
-        loader.write(data.getvalue())
-        loader.close()
-        image.set_from_pixbuf(loader.get_pixbuf())
-
-    def draw_badge(self, ctx, width):
-        shade = STATES[self.kind][2]
-        ctx.translate(width / 2, 34)
-        for radius, alpha in [(33, .10), (24, 1)]:
-            color(ctx, shade, alpha)
-            ctx.arc(0, 0, radius, 0, math.tau)
-            ctx.fill()
-        ctx.set_source_rgb(1, 1, 1)
-        ctx.set_line_width(3.5)
-        ctx.set_line_cap(1)
-        if self.kind == "ok":
-            ctx.move_to(-10, 0)
-            ctx.line_to(-3, 7)
-            ctx.line_to(11, -7)
-        elif self.kind == "paused":
-            for x in (-5, 5):
-                ctx.move_to(x, -8)
-                ctx.line_to(x, 8)
-        elif self.kind == "start":
-            ctx.arc(0, 0, 10, 0, math.pi * 1.5)
-        else:
-            ctx.move_to(0, -10)
-            ctx.line_to(0, 3)
-            ctx.move_to(0, 10)
-            ctx.line_to(0, 10.1)
-        ctx.stroke()
-
-    def draw_bars(self, ctx, width):
-        width = width / 60
-        ctx.set_line_width(width * .64)
-        ctx.set_line_cap(1)
+    def update_bars(self):
         slots = [None] * 60
-        for t, sample in self.history.samples:
+        for t, kind in self.history.samples:
             age = round((self.history.previous - t) / INTERVAL)
             if 0 <= age < 60:
-                slots[59 - age] = sample
-        for i, kind in enumerate(slots):
-            color(ctx, STATES[kind][2] if kind else "#dce4e7")
-            x = (i + .5) * width
-            ctx.move_to(x, 3)
-            ctx.line_to(x, 25)
-            ctx.stroke()
+                slots[59 - age] = kind
+        for bar, kind in zip(self.bars, slots):
+            classes = ["netme-sample"]
+            if kind:
+                classes.append(status_style(kind)[1])
+            bar.set_css_classes(classes)
 
-    def render(self, kind, ms):
+    def render(self, kind, ms, status_detail=None):
         self.kind = kind
         title, detail, _ = STATES[kind]
         self.title.set_text(title)
-        self.detail.set_text(detail)
+        self.detail.set_text(status_detail or detail)
         self.latency.set_text("—" if ms is None else f"{ms} ms")
         events = self.history.events()
         today = datetime.now().date()
         self.count.set_text(str(sum(datetime.fromtimestamp(row[1]).date() == today
                                     for row in events)))
+        last = ""
         if self.history.active:
-            self.last.set_text("Interrupted since " + stamp(events[0][1]))
+            last = "Interrupted since " + stamp(events[0][1])
         elif events and datetime.fromtimestamp(events[0][1]).date() == today:
-            self.last.set_text("Last interruption at " + stamp(events[0][1]))
-        else:
-            self.last.set_text("Checks every 10 seconds" if kind != "paused" else "Checks paused")
-        self.paint(self.bars, 356, 28, self.draw_bars)
-        self.paint(self.badge, 68, 68, self.draw_badge)
+            last = "Last interruption at " + stamp(events[0][1])
+        self.last.set_text(last)
+        self.last.set_visible(bool(last))
+        icon, style = status_style(kind)
+        self.badge.set_from_icon_name(icon)
+        self.badge.set_css_classes(["netme-badge", style])
+        self.update_bars()
 
     def troubleshoot(self, *_):
         self.generation += 1
@@ -601,18 +737,15 @@ class Monitor:
             proxy = "Proxy settings unavailable."
         GLib.idle_add(self.present_diagnosis, generation, current, fix, advice, proxy)
 
-    def message(self, title, text, action=None):
-        dialog = Gtk.MessageDialog(transient_for=self.window, modal=True,
-                                   destroy_with_parent=True, text=title)
-        dialog.format_secondary_text(text)
-        dialog.add_button("Leave unchanged" if action else "Close", Gtk.ResponseType.CLOSE)
+    def message(self, title, text, callback, action=None):
+        dialog = Adw.AlertDialog(heading=title, body=text)
+        dialog.add_response("close", "Leave unchanged" if action else "Close")
+        dialog.set_default_response("close")
+        dialog.set_close_response("close")
         if action:
-            dialog.add_button(action, Gtk.ResponseType.ACCEPT)
-        dialog.set_default_response(Gtk.ResponseType.CLOSE)
-        dialog.get_widget_for_response(Gtk.ResponseType.CLOSE).grab_focus()
-        response = dialog.run()
-        dialog.destroy()
-        return response == Gtk.ResponseType.ACCEPT
+            dialog.add_response("repair", action)
+        dialog.connect("response", lambda _dialog, response: callback(response == "repair"))
+        dialog.present(self.window)
 
     def present_diagnosis(self, generation, current, fix, advice, proxy):
         if generation != self.generation:
@@ -633,9 +766,14 @@ class Monitor:
             if not fix.reconnect_vpn:
                 text += ("\n\nThis may affect VPN connections, including ones NetMe cannot detect. "
                          "Do you want NetMe to apply this fix once?")
-        accepted = self.message(title, text, fix.title if fix else None)
+        self.message(title, text,
+                     lambda accepted: self.confirm(generation, kind, fix, accepted),
+                     fix.title if fix else None)
+        return False
+
+    def confirm(self, generation, kind, fix, accepted):
         if generation != self.generation:
-            return False
+            return
         if accepted and fix:
             self.detail.set_text("Running repair and verifying connection…")
             threading.Thread(target=self.repair_worker, args=(generation, kind, fix),
@@ -644,7 +782,6 @@ class Monitor:
             if fix:
                 self.history.log_check("Repair declined", "No command was run.")
             self.resume_checks()
-        return False
 
     def repair_worker(self, generation, kind, fix):
         result, title, detail = run_fix(kind, fix, approved=True)
@@ -661,8 +798,8 @@ class Monitor:
             self.history.previous = None
         self.history.record(time.time(), result[0])
         self.render(*result)
-        self.message(title, text)
-        self.resume_checks()
+        self.message(title, text, lambda _: self.resume_checks()
+                     if generation == self.generation else None)
         return False
 
     def resume_checks(self):
@@ -673,39 +810,318 @@ class Monitor:
         self.tick()
 
     def show_history(self, *_):
-        dialog = Gtk.Dialog(title="Connection history", transient_for=self.window, modal=True)
-        dialog.set_default_size(535, 360)
-        dialog.add_button("Copy report", 1)
-        dialog.add_button("Close", Gtk.ResponseType.CLOSE)
-        scroll = Gtk.ScrolledWindow()
-        view = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD,
-                            left_margin=18, right_margin=18, top_margin=18, bottom_margin=18)
+        dialog = Adw.Dialog(title="Connection history", content_width=510, content_height=360)
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        toolbar.add_top_bar(header)
+
         report = self.history.report()
+        copy = Gtk.Button(label="Copy report")
+        copy.connect("clicked", lambda button: self.copy_report(button, report))
+        header.pack_start(copy)
+        view = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                            left_margin=20, right_margin=20, top_margin=18, bottom_margin=18)
         view.get_buffer().set_text(report)
-        scroll.add(view)
-        dialog.get_content_area().pack_start(scroll, True, True, 0)
-        dialog.show_all()
-        if dialog.run() == 1:
-            clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-            clipboard.set_text(report, -1)
-            clipboard.store()
-        dialog.destroy()
+        scroll = Gtk.ScrolledWindow(child=view)
+        toolbar.set_content(scroll)
+        dialog.set_child(toolbar)
+        dialog.present(self.window)
+
+    def copy_report(self, button, report):
+        self.window.get_clipboard().set(report)
+        button.set_label("Copied")
+
+    def watch_network(self):
+        monitor = Gio.NetworkMonitor.get_default()
+        self.network_watches.append((monitor, monitor.connect("network-changed", self.network_changed)))
+        schemas = Gio.SettingsSchemaSource.get_default()
+        if schemas and schemas.lookup("org.gnome.system.proxy", True):
+            root = Gio.Settings.new("org.gnome.system.proxy")
+            for settings in (root, *(root.get_child(name) for name in ("http", "https", "socks"))):
+                self.network_watches.append((settings, settings.connect("changed", self.network_changed)))
+
+    def network_changed(self, *_):
+        if self.kind == "paused":
+            return
+        if self.refresh_source:
+            GLib.source_remove(self.refresh_source)
+        self.refresh_source = GLib.timeout_add(200, self.refresh_network)
+
+    def refresh_network(self):
+        self.refresh_source = None
+        if self.kind == "paused":
+            return False
+        if not self.repairing:
+            self.generation += 1
+            self.health.baseline.clear()
+            self.health.slow = 0
+            self.due = 0
+        self.refresh_websites()
+        return False
+
+    def new_website_session(self):
+        resolver = (Gio.SimpleProxyResolver.new(self.custom_proxy, None) if self.custom_proxy
+                    else Gio.ProxyResolver.get_default())
+        return Soup.Session(timeout=5, proxy_resolver=resolver)
+
+    def refresh_websites(self, *_):
+        if self.kind == "paused":
+            return
+        self.cancel_websites()
+        self.cancel_proxy()
+        self.website_session = self.new_website_session()
+        for url in self.websites:
+            self.site_status(url, "Checking…")
+        self.proxy_value.set_text("Checking…")
+        self.websites_due = 0
+        self.proxy_due = 0
+        self.tick()
+
+    def cancel_proxy(self):
+        if self.proxy_job:
+            self.proxy_job.cancel()
+            self.proxy_job = None
+
+    def check_proxy(self):
+        if self.proxy_job:
+            return
+        self.proxy_job = Gio.Cancellable()
+        resolver = self.website_session.get_proxy_resolver()
+        resolver.lookup_async(PROXY_TEST_URL, self.proxy_job, self.proxy_resolved, self.proxy_job)
+
+    def proxy_resolved(self, resolver, result, job):
+        if job is not self.proxy_job:
+            return
+        try:
+            routes = resolver.lookup_finish(result)
+        except GLib.Error:
+            self.proxy_job = None
+            self.proxy_value.set_text("Unavailable")
+            return
+        if not routes or routes[0] == "direct://":
+            self.proxy_job = None
+            self.proxy_value.set_text("None")
+            return
+
+        # Use the selected proxy explicitly, with a fresh connection and no direct fallback.
+        request = Soup.Message.new("HEAD", PROXY_TEST_URL)
+        request.set_flags(Soup.MessageFlags.NO_REDIRECT)
+        proxy = Gio.SimpleProxyResolver.new(routes[0], None)
+        session = Soup.Session(timeout=5, proxy_resolver=proxy)
+        session.send_async(request, GLib.PRIORITY_DEFAULT, job, self.proxy_finished,
+                           (job, time.monotonic()))
+
+    def proxy_finished(self, session, result, data):
+        job, started = data
+        try:
+            session.send_finish(result).close(None)
+            value = f"{round((time.monotonic() - started) * 1000)} ms"
+        except GLib.Error:
+            value = "No response"
+        if job is self.proxy_job:
+            self.proxy_job = None
+            self.proxy_value.set_text(value)
+
+    def show_websites(self, *_):
+        dialog = Adw.Dialog(title="Websites", content_width=440, content_height=350)
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        toolbar.add_top_bar(header)
+        check = Gtk.Button(label="Check now", sensitive=self.kind != "paused")
+        check.connect("clicked", self.refresh_websites)
+        header.pack_start(check)
+        group = Adw.PreferencesGroup(description="Checks every few seconds while this window is open.")
+        margin(group, 18)
+        content = box(True, 12)
+        content.append(group)
+        content.append(self.proxy_preferences())
+        scroll = Gtk.ScrolledWindow(child=content, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        toolbar.set_content(scroll)
+        dialog.set_child(toolbar)
+        self.website_dialog = dialog
+        self.website_group = group
+        self.website_rows = {}
+        self.website_entry = Adw.EntryRow(title="Website address")
+        add = Gtk.Button(label="Add", valign=Gtk.Align.CENTER)
+        self.website_entry.add_suffix(add)
+        add.connect("clicked", self.add_website)
+        self.website_entry.connect("entry-activated", self.add_website)
+        self.website_error = label("", "error")
+        self.website_error.set_wrap(True)
+        self.website_error.set_visible(False)
+        group.set_header_suffix(self.website_error)
+        for url in self.websites:
+            self.add_website_row(url)
+        group.add(self.website_entry)
+        self.website_entry.set_visible(len(self.websites) < 3)
+        dialog.connect("closed", self.close_websites)
+        dialog.present(self.window)
+        self.refresh_websites()
+
+    def proxy_preferences(self):
+        group = Adw.PreferencesGroup()
+        margin(group, 18)
+        proxy = Adw.ExpanderRow(title="Proxy", subtitle="Custom address" if self.custom_proxy
+                                else "Automatic · Ubuntu settings")
+        proxy.set_title_lines(1)
+        entry = Adw.EntryRow(title="HTTP or SOCKS5 address")
+        entry.set_text(self.custom_proxy or "")
+        apply = Gtk.Button(label="Apply", valign=Gtk.Align.CENTER)
+        entry.add_suffix(apply)
+        row = Adw.ActionRow(title="Leave empty to use Ubuntu settings.",
+                            subtitle="Example: socks5://127.0.0.1:1080")
+        def save(*_):
+            try:
+                value = proxy_url(entry.get_text())
+            except ValueError as exc:
+                row.set_title(str(exc))
+                return
+            with self.history.db:
+                if value:
+                    self.history.db.execute("INSERT OR REPLACE INTO settings VALUES ('proxy', ?)", (value,))
+                else:
+                    self.history.db.execute("DELETE FROM settings WHERE key='proxy'")
+            self.custom_proxy = value
+            proxy.set_subtitle("Custom address" if value else "Automatic · Ubuntu settings")
+            row.set_title("Proxy saved.")
+            if self.kind == "paused":
+                self.website_session = self.new_website_session()
+            else:
+                self.refresh_websites()
+        apply.connect("clicked", save)
+        entry.connect("entry-activated", save)
+        proxy.add_row(entry)
+        proxy.add_row(row)
+        group.add(proxy)
+        return group
+
+    def close_websites(self, dialog):
+        if self.website_dialog == dialog:
+            self.website_dialog = None
+            self.website_rows = {}
+
+    def add_website(self, *_):
+        if len(self.websites) >= 3:
+            return
+        try:
+            url = website_url(self.website_entry.get_text())
+            if url in self.websites:
+                raise ValueError("You already monitor this website.")
+        except ValueError as exc:
+            self.website_error.set_text(str(exc))
+            self.website_error.set_visible(True)
+            return
+        with self.history.db:
+            self.history.db.execute("INSERT INTO websites VALUES (?)", (url,))
+        self.websites[url] = "Waiting for first check"
+        self.website_group.remove(self.website_entry)
+        self.add_website_row(url)
+        self.website_group.add(self.website_entry)
+        self.website_entry.set_text("")
+        self.website_error.set_visible(False)
+        self.website_entry.set_visible(len(self.websites) < 3)
+        if self.kind != "paused":
+            self.check_website(url)
+
+    def add_website_row(self, url):
+        row = Adw.ActionRow(title=url, subtitle=self.websites[url], title_lines=1,
+                            use_markup=False, tooltip_text=url)
+        remove = Gtk.Button(icon_name="edit-delete-symbolic", valign=Gtk.Align.CENTER,
+                            tooltip_text="Remove website")
+        remove.update_property([Gtk.AccessibleProperty.LABEL], ["Remove website"])
+        remove.connect("clicked", lambda _: self.remove_website(url))
+        row.add_suffix(remove)
+        self.website_rows[url] = row
+        self.website_group.add(row)
+
+    def remove_website(self, url):
+        with self.history.db:
+            self.history.db.execute("DELETE FROM websites WHERE url=?", (url,))
+        self.websites.pop(url)
+        job = self.website_jobs.pop(url, None)
+        if job:
+            job.cancel()
+        self.website_group.remove(self.website_rows.pop(url))
+        self.website_error.set_visible(False)
+        self.website_entry.set_visible(True)
+
+    def site_status(self, url, status):
+        self.websites[url] = status
+        if url in self.website_rows:
+            self.website_rows[url].set_subtitle(status)
+
+    def check_website(self, url):
+        if url in self.website_jobs:
+            return
+        request = Soup.Message.new("HEAD", url)
+        request.set_flags(Soup.MessageFlags.NO_REDIRECT)
+        cancellable = Gio.Cancellable()
+        self.website_jobs[url] = cancellable
+        self.website_session.send_async(request, GLib.PRIORITY_DEFAULT, cancellable,
+                                        self.website_finished, (url, request, cancellable))
+
+    def website_finished(self, session, result, job):
+        url, request, cancellable = job
+        try:
+            session.send_finish(result).close(None)
+            code = int(request.get_status())
+            result_label = "Server error" if code >= 500 else "Responded"
+            status = f"{result_label} · HTTP {code}"
+        except GLib.Error as exc:
+            if exc.matches(Gio.tls_error_quark(), Gio.TlsError.BAD_CERTIFICATE):
+                status = "Certificate error"
+            else:
+                status = "No response"
+        if self.website_jobs.get(url) is cancellable:
+            self.website_jobs.pop(url)
+            self.site_status(url, status)
+
+    def cancel_websites(self):
+        for job in self.website_jobs.values():
+            job.cancel()
+        self.website_jobs.clear()
+
+    def notify(self, event):
+        app = self.window.get_application()
+        if event and app:
+            notification = Gio.Notification.new(event[0])
+            notification.set_body(event[1])
+            app.send_notification("netme-connection", notification)
 
     def toggle(self, *_):
         self.generation += 1
         self.history.reset()
         resume = self.kind == "paused"
+        self.health.reset()
+        self.cancel_websites()
+        self.cancel_proxy()
+        self.proxy_value.set_text("Checking…" if resume else "Paused")
+        self.websites_due = self.proxy_due = 0
+        for url in self.websites:
+            self.site_status(url, "Waiting for first check" if resume else "Paused")
         self.trouble.set_sensitive(resume)
-        self.pause.set_label("Pause" if resume else "Resume")
+        action = "Pause monitoring" if resume else "Resume monitoring"
+        self.pause.set_icon_name("media-playback-pause-symbolic" if resume else
+                                 "media-playback-start-symbolic")
+        self.pause.set_tooltip_text(action)
+        self.pause.update_property([Gtk.AccessibleProperty.LABEL], [action])
         self.render("start" if resume else "paused", None)
         self.due = 0
         self.tick()
 
     def start(self):
-        self.timer = GLib.timeout_add(1000, self.tick)
+        self.watch_network()
+        self.timer = GLib.timeout_add(500, self.tick)
         self.tick()
 
     def tick(self):
+        if self.kind != "paused" and time.monotonic() >= self.websites_due:
+            self.websites_due = time.monotonic() + (5 if self.website_dialog else WEBSITE_INTERVAL)
+            for url in self.websites:
+                self.check_website(url)
+        if self.kind != "paused" and time.monotonic() >= self.proxy_due:
+            self.proxy_due = time.monotonic() + 10
+            self.check_proxy()
         if not self.repairing and not self.busy and self.kind != "paused" and time.monotonic() >= self.due:
             self.busy = True
             self.due = time.monotonic() + INTERVAL - 0.1
@@ -724,15 +1140,26 @@ class Monitor:
     def finish(self, generation, t, result):
         self.busy = False
         if generation == self.generation:
-            self.history.record(t, result[0])
-            self.render(*result)
+            kind, ms = result
+            detail, event = self.health.observe(time.monotonic(), kind, ms)
+            display_kind = "unstable" if detail else kind
+            self.history.record(t, kind, display_kind)
+            self.render(display_kind, ms, detail)
+            self.notify(event)
         return False
 
     def stop(self, *_):
         self.generation += 1
+        self.cancel_websites()
+        self.cancel_proxy()
+        if self.refresh_source:
+            GLib.source_remove(self.refresh_source)
+        for source, handler in self.network_watches:
+            source.disconnect(handler)
         if self.timer:
             GLib.source_remove(self.timer)
         self.history.db.close()
+        return False
 
 
 def activate(app):
@@ -741,13 +1168,17 @@ def activate(app):
         return
     folder = Path(GLib.get_user_state_dir()) / "netme"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    window = Gtk.ApplicationWindow(application=app)
+    provider = Gtk.CssProvider()
+    provider.load_from_data(STYLE)
+    window = Adw.ApplicationWindow(application=app)
+    Gtk.StyleContext.add_provider_for_display(window.get_display(), provider,
+                                             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     monitor = Monitor(window, History(folder / "history.sqlite"))
-    window.show_all()
+    window.present()
     monitor.start()
 
 
 if __name__ == "__main__":
-    app = Gtk.Application(application_id="io.github.MahanKenarroudi.NetMe")
+    app = Adw.Application(application_id="io.github.MahanKenarroudi.NetMe")
     app.connect("activate", activate)
     app.run()
